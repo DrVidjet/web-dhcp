@@ -354,13 +354,13 @@ else
     havefix=$(grep -rhqsE "^[[:space:]]*dhcp-hostsfile[[:space:]]*=[[:space:]]*$FIXHOSTS$" /etc/dnsmasq.conf /etc/dnsmasq.d/ && echo 1 || true)
     if [ "$cur" = "$INSTALL_DIR/pxe-dhcp-hook" ]; then
       echo "хук уже подключён к dnsmasq"
-      if dnsmasq_renewal && ! grep -rqsE '^[[:space:]]*script-on-renewal' /etc/dnsmasq.conf /etc/dnsmasq.d/; then
-        echo "script-on-renewal" > "$HOOKCONF"
-        sctl restart dnsmasq && echo "хук будет вызываться и при продлении аренды: $HOOKCONF"
-      fi
-      if [ -z "$havefix" ]; then
-        echo "dhcp-hostsfile=$FIXHOSTS" > "$HOOKCONF"
-        sctl restart dnsmasq && echo "закрепление IP подключено: $HOOKCONF"
+      need=0
+      if [ -z "$havefix" ]; then need=1; fi
+      if dnsmasq_renewal && ! grep -qsE '^[[:space:]]*script-on-renewal' "$HOOKCONF"; then need=1; fi
+      if [ "$need" = 1 ]; then
+        # один файл: и продление аренды, и закрепления (раньше вторая запись затирала первую)
+        { dnsmasq_renewal && echo "script-on-renewal"; echo "dhcp-hostsfile=$FIXHOSTS"; } > "$HOOKCONF"
+        sctl restart dnsmasq && echo "закрепление IP и продление аренды подключены: $HOOKCONF"
       fi
     elif [ -n "$cur" ]; then
       warn "в dnsmasq уже другой dhcp-script ($cur) - история клиентов (vendor class, «впервые») заполняться не будет"
