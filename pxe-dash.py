@@ -376,7 +376,11 @@ PAGE = r"""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
 <title>%%title%%</title>
 <style>
 :root{--bg:#f4f6fb;--card:#fff;--fg:#1f2430;--muted:#6b7280;--line:#e6e9f0;--accent:#4f46e5;--accent2:#6366f1;--ok:#16a34a;--warn:#d97706;--off:#9ca3af;--bmc:#fff7e6;--shadow:0 1px 2px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.06)}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--fg:#e6e8ee;--muted:#9aa3b2;--line:#262b36;--bmc:#2a2214;--off:#6b7280;--shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.35)}}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--fg:#e6e8ee;--muted:#9aa3b2;--line:#262b36;--accent:#a5b4fc;--accent2:#818cf8;--bmc:#2a2214;--off:#6b7280;--shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.35)}}
+a{color:var(--accent)}
+a:hover{color:var(--accent2)}
+.chip a{color:var(--accent);text-decoration:none;font-weight:600}
+.chip a:hover{text-decoration:underline}
 *{box-sizing:border-box}
 body{margin:0;padding:28px 18px 60px;color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background-color:var(--bg);background-image:radial-gradient(1100px 620px at 8% -12%,rgba(99,102,241,.10),transparent 70%),radial-gradient(900px 520px at 100% -5%,rgba(56,189,248,.05),transparent 72%);background-repeat:no-repeat;background-attachment:fixed;min-height:100vh}
 @media (prefers-color-scheme:dark){body{background-image:radial-gradient(1100px 620px at 8% -12%,rgba(99,102,241,.16),transparent 70%),radial-gradient(900px 520px at 100% -5%,rgba(56,189,248,.07),transparent 72%)}}
