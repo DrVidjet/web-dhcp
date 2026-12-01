@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""pxe-dhcp-fixed: перенести закреплённые IP (DASH_FIXED_DIR/*.json) в dhcp-hostsfile dnsmasq
-и перечитать dnsmasq (SIGHUP). Запускается таймером <служба>-fixed.timer (ставит start.sh) от root.
+"""pxe-dhcp-fixed: закреплённые IP -> dhcp-hostsfile dnsmasq, плюс импорт статических клиентов из ARP
+в историю (DASH_HOSTS_DIR) на DASH_PRUNE_HOURS (чистка забывает их, как и DHCP-клиентов).
+Запускается таймером <служба>-fixed.timer (ставит start.sh) от root.
 
-Использование: pxe-dhcp-fixed [--dry-run] [папка_закреплений] [файл_dhcp-hosts]
-Без аргументов: DASH_FIXED_DIR и DASH_FIXED_HOSTS из окружения или значения по умолчанию.
+Использование: pxe-dhcp-fixed [--dry-run] [папка_закреплений] [файл_dhcp-hosts] [папка_истории] [arp_файл] [интерфейс]
+Без аргументов: значения из .env рядом со скриптом или по умолчанию.
 Файл dhcp-hostsfile - строки "MAC,IP" (формат как справа от "=" у dhcp-host), менять его без
 перезапуска dnsmasq можно, если послать SIGHUP (systemctl reload dnsmasq).
 """
@@ -13,10 +14,31 @@ import logging
 import os
 import subprocess
 import sys
+import time
+
+
+def load_env():
+    """.env (KEY=VALUE) рядом со скриптом: оттуда берутся пути по умолчанию."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    conf = {}
+    try:
+        with open(os.path.join(here, ".env"), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    if v.strip():
+                        conf[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return conf
+
+
+C = load_env()
 
 
 def setup_logging():
-    level = logging.getLevelName(os.environ.get("DASH_LOG_LEVEL", "INFO").strip().upper())
+    level = logging.getLevelName((os.environ.get("DASH_LOG_LEVEL") or C.get("DASH_LOG_LEVEL", "INFO")).strip().upper())
     fmt = "%(levelname)s %(message)s" if os.environ.get("JOURNAL_STREAM") else "%(asctime)s %(levelname)s %(message)s"
     logging.basicConfig(level=level if isinstance(level, int) else logging.INFO, format=fmt, datefmt="%Y-%m-%d %H:%M:%S")
 
@@ -26,8 +48,11 @@ log = logging.getLogger("pxe-dhcp-fixed")
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 DRY = "--dry-run" in sys.argv
-FIXED_DIR = ARGS[0] if len(ARGS) > 0 else os.environ.get("DASH_FIXED_DIR", "/var/lib/web-dhcp-labels/fixed")
-OUT = ARGS[1] if len(ARGS) > 1 else os.environ.get("DASH_FIXED_HOSTS", "/etc/dnsmasq.d/web-dhcp-fixed.hosts")
+FIXED_DIR = ARGS[0] if len(ARGS) > 0 else C.get("DASH_FIXED_DIR") or "/var/lib/web-dhcp-labels/fixed"
+OUT = ARGS[1] if len(ARGS) > 1 else C.get("DASH_FIXED_HOSTS") or "/etc/dnsmasq.d/web-dhcp-fixed.hosts"
+HOSTS_DIR = ARGS[2] if len(ARGS) > 2 else C.get("DASH_HOSTS_DIR", "/var/lib/web-dhcp/hosts")
+ARP_FILE = ARGS[3] if len(ARGS) > 3 else C.get("DASH_ARP_FILE", "/proc/net/arp")
+IFACE = ARGS[4] if len(ARGS) > 4 else C.get("DASH_IFACE", "")
 
 
 def collect():
@@ -67,12 +92,77 @@ def reload_dnsmasq():
     log.debug("dnsmasq не перечитан (нет systemd/служба не запущена) - файл %s обновлён", OUT)
 
 
+def import_arp(now=None):
+    """Добавить/обновить в истории клиентов, видимых в ARP (статические адреса без DHCP).
+    Записи помечаются last_action="arp"; файлы DHCP-клиентов (другие last_action) не трогаются.
+    Чистка <служба>-prune.timer забывает их через DASH_PRUNE_HOURS, как обычных клиентов."""
+    now = int(time.time()) if now is None else now
+    try:
+        with open(ARP_FILE) as f:
+            next(f)
+            entries = []
+            for line in f:
+                p = line.split()
+                if len(p) >= 6 and (not IFACE or p[5] == IFACE) and p[2] == "0x2":
+                    mac = p[3].lower()
+                    if (len(mac) == 17 and all(c in "0123456789abcdef:" for c in mac)
+                            and mac not in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff")):
+                        entries.append((mac, p[0]))
+    except OSError as ex:
+        log.debug("ARP %s не прочитан: %s", ARP_FILE, ex)
+        return 0
+    try:
+        os.makedirs(HOSTS_DIR, exist_ok=True)
+    except OSError as ex:
+        log.warning("нет папки истории %s: %s", HOSTS_DIR, ex)
+        return 0
+    changed = added = moved = 0
+    for mac, ip in entries:
+        path = os.path.join(HOSTS_DIR, mac.replace(":", "") + ".json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                h = json.load(f)
+        except (OSError, ValueError):
+            h = None
+        write = False
+        if h is None:
+            h = {"mac": mac, "first_seen": now, "last_seen": now, "ip": ip, "last_action": "arp"}
+            write = True
+            added += 1
+        elif h.get("last_action") == "arp":
+            if h.get("ip") != ip:
+                h["ip"] = ip
+                write = True
+                moved += 1
+            if now - int(h.get("last_seen", 0)) >= 300:  # отметка не чаще раза в 5 минут
+                h["last_seen"] = now
+                write = True
+        else:
+            continue  # клиент DHCP: историю ведёт pxe-dhcp-hook
+        if not write:
+            continue
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(h, f)
+            os.replace(tmp, path)
+            changed += 1
+        except OSError as ex:
+            log.warning("история %s не записана: %s", path, ex)
+    if added or moved:
+        log.info("ARP: %d новых, %d сменили адрес (%s, %s)", added, moved, ARP_FILE, IFACE or "все")
+    elif changed:
+        log.debug("ARP: обновлено %d записей (%s)", changed, ARP_FILE)
+    return changed
+
+
 def main():
     lines = collect()
     text = "".join(line + "\n" for line in lines) or "# закреплённых IP нет\n"
     if DRY:
         sys.stdout.write(text)
         return 0
+    rc = 0
     try:
         with open(OUT, encoding="utf-8") as f:
             old = f.read()
@@ -80,18 +170,19 @@ def main():
         old = None
     if old == text:
         log.debug("dhcp-hostsfile без изменений (%d закреплений)", len(lines))
-        return 0
-    if not os.path.isdir(os.path.dirname(OUT)):
+    elif not os.path.isdir(os.path.dirname(OUT)):
         log.warning("нет папки для %s - закрепления не применены", OUT)
-        return 1
-    tmp = OUT + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, OUT)
-    log.info("dhcp-hostsfile: %d закреплений (%s)", len(lines), OUT)
-    reload_dnsmasq()
-    return 0
+        rc = 1
+    else:
+        tmp = OUT + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OUT)
+        log.info("dhcp-hostsfile: %d закреплений (%s)", len(lines), OUT)
+        reload_dnsmasq()
+    import_arp()
+    return rc
 
 
 if __name__ == "__main__":

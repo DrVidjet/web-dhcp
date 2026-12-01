@@ -69,6 +69,7 @@ def warn_once(key, msg, *args):
 LISTEN = (C.get("DASH_BIND", "0.0.0.0"), int(C.get("DASH_PORT", "8080")))
 IFACE = C.get("DASH_IFACE", "")                      # интерфейс DHCP-сети: по его ARP-таблице - «в сети»
 LEASES = C.get("DASH_LEASES", "/var/lib/misc/dnsmasq.leases")
+ARP_FILE = C.get("DASH_ARP_FILE", "/proc/net/arp")   # кто сейчас в сети (в т.ч. статические адреса)
 HOSTS_DIR = C.get("DASH_HOSTS_DIR", "/var/lib/web-dhcp/hosts")  # пишет pxe-dhcp-hook
 TITLE = C.get("DASH_TITLE", "DHCP-клиенты")
 SERVER_ADDR = C.get("DASH_SERVER_ADDR", "")          # показывается в шапке
@@ -273,7 +274,7 @@ def read_hosts():
 def read_arp():
     arp = {}
     try:
-        with open("/proc/net/arp") as f:
+        with open(ARP_FILE) as f:
             next(f)
             for line in f:
                 p = line.split()
@@ -305,13 +306,17 @@ def iventoy_status():
 def collect():
     leases, hosts, arp, labels = read_leases(), read_hosts(), read_arp(), read_labels()
     fixed = read_fixed()
+    arp_by_mac = {}
+    for aip, amac in arp.items():
+        arp_by_mac.setdefault(amac, aip)  # MAC -> адрес из ARP (в т.ч. статический, без аренды)
     now = int(time.time())
     rows = []
-    for mac in set(leases) | set(hosts) | set(fixed):
+    for mac in set(leases) | set(hosts) | set(fixed) | set(arp_by_mac):
         lease, host = leases.get(mac, {}), hosts.get(mac, {})
-        if not host and not (lease and lease["expires"] > now) and not fixed.get(mac):
-            continue  # forgotten by pxe-dash-prune, only a stale lease line is left
-        ip = lease.get("ip") or host.get("ip") or fixed.get(mac, "")
+        live = bool(lease and lease["expires"] > now)
+        ip = (lease.get("ip") if live else "") or arp_by_mac.get(mac) or host.get("ip") or fixed.get(mac, "")
+        if not ip:
+            continue
         vc = host.get("vendor_class", "")
         with lock:
             is_bmc = ipmi_cache.get(ip, (False, 0))[0]
@@ -326,8 +331,8 @@ def collect():
             "fixed_ip": fixed.get(mac, ""),
             "hostname": lease.get("hostname") or host.get("hostname") or host.get("supplied_hostname", ""),
             "vendor": OUI.get(mac.replace(":", "")[:6], ""),
-            "online": arp.get(ip) == mac,
-            "lease": "active" if lease and lease["expires"] > now else "expired",
+            "online": arp_by_mac.get(mac) == ip,
+            "lease": "active" if live else "expired",
             "expires": lease.get("expires", 0), "last_seen": host.get("last_seen", 0),
             "first_seen": host.get("first_seen", 0),
         })
@@ -337,7 +342,7 @@ def collect():
 
 def prober():
     while True:
-        ips = {r["ip"] for r in collect() if r["ip"] and r["lease"] == "active"}
+        ips = {r["ip"] for r in collect() if r["ip"] and (r["online"] or r["lease"] == "active")}
         try:
             for ip in ips:
                 res = probe_ipmi(ip)
