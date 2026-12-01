@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    - cron: "0 5 * * 1" # по понедельникам: ловит изменения в дистрибутивах
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n
+        run: bash -n install.sh start.sh tools/make-oui.sh tests/container.sh
+      - name: shellcheck
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q shellcheck
+          shellcheck -x install.sh start.sh tools/make-oui.sh tests/container.sh
+      - name: ruff
+        run: |
+          pipx run ruff check --select F,E,W --ignore E501 pxe-dash.py tests/test_dash.py
+          for f in pxe-dash-prune pxe-dhcp-hook pxe-dhcp-fixed; do
+            pipx run ruff check --select F,E,W --ignore E501 --stdin-filename "$f.py" - < "$f"
+          done
+      - name: совместимость с Python 3.7 (Debian 10)
+        run: |
+          for f in pxe-dash-prune pxe-dhcp-hook pxe-dhcp-fixed; do cp "$f" "/tmp/$f.py"; done
+          pipx run vermin --target=3.7- --no-tips --violations pxe-dash.py tests/test_dash.py /tmp/pxe-dash-prune.py /tmp/pxe-dhcp-hook.py /tmp/pxe-dhcp-fixed.py
+
+  tests:
+    name: tests (python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: tests/test_dash.py
+        run: python tests/test_dash.py -v
+
+  tests-py37:
+    name: tests (python 3.7, как в Debian 10)
+    runs-on: ubuntu-latest
+    container: python:3.7-slim
+    steps:
+      - uses: actions/checkout@v4
+      - run: python tests/test_dash.py -v
+
+  distros:
+    name: start.sh (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian:10, debian:12, debian:13, ubuntu:24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - name: tests/container.sh (пакеты ставит сам start.sh)
+        run: bash tests/container.sh
+
+  linux-systemd:
+    name: install.sh + настоящий systemd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install.sh (из этой копии)
+        run: |
+          printf 'INSTALL_DIR=/opt/web-dhcp\nDASH_PORT=18080\nINSTALL_DHCP=y\n' > /tmp/answers.env
+          sudo WEBDHCP_SRC=$PWD bash install.sh -y --answers /tmp/answers.env
+      - name: служба и страница работают
+        run: |
+          systemctl is-active web-dhcp
+          curl -fsS http://127.0.0.1:18080/api
+          curl -fsS http://127.0.0.1:18080/ | grep -q 'class="pin'
+      - name: закрепление IP применяется к dnsmasq
+        run: |
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            -d '{"mac":"aa:bb:cc:dd:ee:99","ip":"192.0.2.99"}' http://127.0.0.1:18080/api/fix
+          for i in $(seq 45); do
+            grep -q 'aa:bb:cc:dd:ee:99,192.0.2.99' /etc/dnsmasq.d/web-dhcp-fixed.hosts && break
+            sleep 2
+          done
+          grep -qx 'aa:bb:cc:dd:ee:99,192.0.2.99' /etc/dnsmasq.d/web-dhcp-fixed.hosts
+          dnsmasq --test --conf-dir=/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new
+      - name: повторный запуск (обновление)
+        run: sudo WEBDHCP_SRC=$PWD bash install.sh -y && systemctl is-active web-dhcp
+      - name: удаление
+        run: |
+          sudo bash start.sh -y --uninstall
+          ! systemctl is-active web-dhcp
+          test ! -e /etc/dnsmasq.d/web-dhcp-fixed.hosts

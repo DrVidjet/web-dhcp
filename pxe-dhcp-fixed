@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""pxe-dhcp-fixed: перенести закреплённые IP (DASH_FIXED_DIR/*.json) в dhcp-hostsfile dnsmasq
+и перечитать dnsmasq (SIGHUP). Запускается таймером <служба>-fixed.timer (ставит start.sh) от root.
+
+Использование: pxe-dhcp-fixed [--dry-run] [папка_закреплений] [файл_dhcp-hosts]
+Без аргументов: DASH_FIXED_DIR и DASH_FIXED_HOSTS из окружения или значения по умолчанию.
+Файл dhcp-hostsfile - строки "MAC,IP" (формат как справа от "=" у dhcp-host), менять его без
+перезапуска dnsmasq можно, если послать SIGHUP (systemctl reload dnsmasq).
+"""
+import ipaddress
+import json
+import logging
+import os
+import subprocess
+import sys
+
+
+def setup_logging():
+    level = logging.getLevelName(os.environ.get("DASH_LOG_LEVEL", "INFO").strip().upper())
+    fmt = "%(levelname)s %(message)s" if os.environ.get("JOURNAL_STREAM") else "%(asctime)s %(levelname)s %(message)s"
+    logging.basicConfig(level=level if isinstance(level, int) else logging.INFO, format=fmt, datefmt="%Y-%m-%d %H:%M:%S")
+
+
+setup_logging()
+log = logging.getLogger("pxe-dhcp-fixed")
+
+ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
+DRY = "--dry-run" in sys.argv
+FIXED_DIR = ARGS[0] if len(ARGS) > 0 else os.environ.get("DASH_FIXED_DIR", "/var/lib/web-dhcp-labels/fixed")
+OUT = ARGS[1] if len(ARGS) > 1 else os.environ.get("DASH_FIXED_HOSTS", "/etc/dnsmasq.d/web-dhcp-fixed.hosts")
+
+
+def collect():
+    """Строки dhcp-hostsfile из JSON-файлов закреплений."""
+    lines = []
+    try:
+        names = sorted(os.listdir(FIXED_DIR))
+    except OSError as ex:
+        log.debug("нет папки закреплений %s: %s", FIXED_DIR, ex)
+        return lines
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        mac = name[:-5].lower()
+        try:
+            with open(os.path.join(FIXED_DIR, name), encoding="utf-8") as f:
+                ip = str(json.load(f).get("ip", "")).strip()
+            if len(mac) != 17 or any(c not in "0123456789abcdef:" for c in mac) or ipaddress.ip_address(ip).version != 4:
+                raise ValueError("плохие mac/ip")
+        except (OSError, ValueError, AttributeError) as ex:
+            log.warning("закрепление %s пропущено: %s", name, ex)
+            continue
+        lines.append("%s,%s" % (mac, ip))
+    return lines
+
+
+def reload_dnsmasq():
+    """Перечитать dhcp-hostsfile в dnsmasq; без systemd (контейнер) - просто в лог."""
+    for cmd in (["systemctl", "reload", "dnsmasq"], ["service", "dnsmasq", "reload"]):
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return
+        if r.returncode == 0:
+            log.debug("dnsmasq перечитал %s (%s)", OUT, " ".join(cmd))
+            return
+    log.debug("dnsmasq не перечитан (нет systemd/служба не запущена) - файл %s обновлён", OUT)
+
+
+def main():
+    lines = collect()
+    text = "".join(line + "\n" for line in lines) or "# закреплённых IP нет\n"
+    if DRY:
+        sys.stdout.write(text)
+        return 0
+    try:
+        with open(OUT, encoding="utf-8") as f:
+            old = f.read()
+    except OSError:
+        old = None
+    if old == text:
+        log.debug("dhcp-hostsfile без изменений (%d закреплений)", len(lines))
+        return 0
+    if not os.path.isdir(os.path.dirname(OUT)):
+        log.warning("нет папки для %s - закрепления не применены", OUT)
+        return 1
+    tmp = OUT + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, OUT)
+    log.info("dhcp-hostsfile: %d закреплений (%s)", len(lines), OUT)
+    reload_dnsmasq()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

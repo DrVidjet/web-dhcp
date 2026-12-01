@@ -2,7 +2,11 @@
 # dhcp-script для dnsmasq: запоминает данные клиента (vendor class, когда впервые/последний раз) для web-dhcp.
 # Каталог - DASH_HOSTS_DIR из .env рядом со скриптом (старое имя - config.env).
 # Лог (уровень DASH_LOG_LEVEL): <INSTALL_LOG_DIR>/<INSTALL_SERVICE>-hook.log, без папки логов - stderr (его пишет dnsmasq).
-import json, logging, os, sys, time
+import json
+import logging
+import os
+import sys
+import time
 if len(sys.argv) < 4 or sys.argv[1] not in ("add", "old", "del"):
     sys.exit(0)
 action, mac, ip = sys.argv[1:4]

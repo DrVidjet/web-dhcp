@@ -29,6 +29,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+SYSTEMD=0; [ -d /run/systemd/system ] && SYSTEMD=1   # в контейнере без systemd служба только записывается
+sctl() { [ "$SYSTEMD" = 1 ] || return 0; systemctl "$@"; }
 
 c_g=$'\e[1;32m'; c_y=$'\e[1;33m'; c_r=$'\e[1;31m'; c_b=$'\e[1m'; c_0=$'\e[0m'
 say()  { printf '\n%s==> %s%s\n' "$c_g" "$*" "$c_0"; }
@@ -85,6 +87,7 @@ ask_yn() {
 gen_pass() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c 12 || true; }
 
 check_debian() {
+  # shellcheck source=/dev/null
   . /etc/os-release
   [ "${ID:-}" = debian ] || [[ " ${ID_LIKE:-} " == *" debian "* ]] || die "Нужен Debian (тут: ${PRETTY_NAME:-?})"
   local dv; dv=$(cut -d. -f1 /etc/debian_version 2>/dev/null)   # у производных (Astra и т.п.) - версия базы Debian
@@ -95,6 +98,7 @@ APT_UPDATED=0
 apt_update() {
   [ "$APT_UPDATED" = 1 ] && return 0
   if ! apt-get update -q; then
+    # shellcheck source=/dev/null
     . /etc/os-release
     if [ "${VERSION_CODENAME:-}" = buster ] || [ "${VERSION_CODENAME:-}" = stretch ]; then
       warn "$VERSION_CODENAME больше не на основных зеркалах - переключаю apt на archive.debian.org"
@@ -129,19 +133,23 @@ make_venv() {   # make_venv папка
   python3 -m venv "$v" || die "не удалось создать venv в $v"
   echo "создано виртуальное окружение $v ($("$v/bin/python3" -V 2>&1))"
 }
-host_ips() { ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1; }
+host_ips() { ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 || true; }
 set_shebang() { sed -i "1s|.*|#!$2 -I|" "$1"; }  # set_shebang файл python
-iface_cidr() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{print $4; exit}'; }
-default_iface() { ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; }
+iface_cidr() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{print $4; exit}' || true; }
+default_iface() { ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true; }
 py() { python3 -c "$@"; }
 
 # ---------------------------------------------------------------- ответы
 check_debian
+need_pkgs python3 python3-venv iputils-ping iproute2   # нужны уже для вопросов (ip, ipaddress)
 [ -n "$ANSWERS" ] && { [ -f "$ANSWERS" ] || die "нет файла $ANSWERS"; read_kv "$ANSWERS"; }
 
 echo "${c_b}web-dhcp — веб-панель клиентов DHCP-сети (dnsmasq)${c_0}"
 [ "$YES" = 1 ] || echo "Enter — значение в [скобках], «-» — оставить пустым."
 ask INSTALL_DIR "Папка установки" "/opt/$APP"
+# защита от rm -rf не туда (удаление папки при --uninstall): только абсолютный нормальный путь
+[[ $INSTALL_DIR == /* && $INSTALL_DIR != / && $INSTALL_DIR != *..* && ${#INSTALL_DIR} -ge 5 ]] \
+  || die "плохая папка установки: «$INSTALL_DIR»"
 read_kv "$INSTALL_DIR/.env"
 read_kv "$INSTALL_DIR/config.env"   # старое имя файла настроек
 ask INSTALL_SERVICE "Имя службы systemd" "$APP"
@@ -149,16 +157,19 @@ SERVICE=$INSTALL_SERVICE
 UNIT=/etc/systemd/system/$SERVICE.service
 PUNIT=/etc/systemd/system/$SERVICE-prune.service
 PTIMER=/etc/systemd/system/$SERVICE-prune.timer
+FUNIT=/etc/systemd/system/$SERVICE-fixed.service
+FTIMER=/etc/systemd/system/$SERVICE-fixed.timer
 DNSCONF=/etc/dnsmasq.d/$SERVICE.conf
 HOOKCONF=/etc/dnsmasq.d/$SERVICE-hook.conf
+FIXHOSTS=/etc/dnsmasq.d/$SERVICE-fixed.hosts
 LOGROT=/etc/logrotate.d/$SERVICE
 
 if [ "$UNINSTALL" = 1 ]; then
   say "Удаление $SERVICE"
-  systemctl disable --now "$SERVICE" "$SERVICE-prune.timer" 2>/dev/null || true
-  rm -f "$UNIT" "$PUNIT" "$PTIMER" "$LOGROT"
+  sctl disable --now "$SERVICE" "$SERVICE-prune.timer" "$SERVICE-fixed.timer" 2>/dev/null || true
+  rm -f "$UNIT" "$PUNIT" "$PTIMER" "$FUNIT" "$FTIMER" "$LOGROT" "$FIXHOSTS"
   if [ -f "$DNSCONF" ] || [ -f "$HOOKCONF" ]; then
-    rm -f "$DNSCONF" "$HOOKCONF"; systemctl restart dnsmasq 2>/dev/null || true
+    rm -f "$DNSCONF" "$HOOKCONF"; sctl restart dnsmasq 2>/dev/null || true
     echo "убраны $DNSCONF $HOOKCONF (DHCP этой установки выключен)"
   fi
   # адрес интерфейса, если его назначал start.sh
@@ -175,7 +186,7 @@ if [ "$UNINSTALL" = 1 ]; then
     fi
     ip addr del "$A" dev "$IF" 2>/dev/null || true
   fi
-  systemctl daemon-reload
+  sctl daemon-reload
   ask_yn DEL_DIR "Удалить папку установки $INSTALL_DIR (код, venv, .env, логи)?" y
   [ "$DEL_DIR" = y ] && rm -rf "$INSTALL_DIR"
   echo "Готово. История клиентов (${PRE[DASH_HOSTS_DIR]:-/var/lib/$APP/hosts}) и подписи не тронуты."
@@ -183,10 +194,11 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 
 echo "Сетевые интерфейсы:"
-for n in $(ls /sys/class/net); do [ "$n" = lo ] && continue; printf '  %-16s %s\n' "$n" "$(iface_cidr "$n")"; done
+for n in /sys/class/net/*; do n=${n##*/}; [ "$n" = lo ] && continue; printf '  %-16s %s\n' "$n" "$(iface_cidr "$n")"; done
 DEF_IF=$(default_iface || true)
 GUESS_IF=""
-for n in $(ls /sys/class/net); do
+for n in /sys/class/net/*; do
+  n=${n##*/}
   [ "$n" = lo ] || [ "$n" = "$DEF_IF" ] || [[ $n == docker* || $n == br-* || $n == veth* || $n == virbr* ]] || { GUESS_IF=$n; break; }
 done
 ask DASH_IFACE "Интерфейс DHCP-сети (клиенты, которых показываем)" "${GUESS_IF:-$DEF_IF}"
@@ -198,7 +210,7 @@ ask DASH_BIND "Адрес, на котором слушать (0.0.0.0 — вс�
 # --- DHCP-сервер
 EXIST_DHCP=$(grep -rlsE "^[[:space:]]*dhcp-range" /etc/dnsmasq.conf /etc/dnsmasq.d/ 2>/dev/null | grep -vxF "$DNSCONF" || true)
 if [ -n "$EXIST_DHCP" ]; then
-  echo "dnsmasq уже раздаёт DHCP (конфиг: $(echo $EXIST_DHCP)) - его не трогаю, подключу только хук."
+  echo "dnsmasq уже раздаёт DHCP (конфиг: $EXIST_DHCP) - его не трогаю, подключу только хук."
   INSTALL_DHCP=n
 else
   ask_yn INSTALL_DHCP "Поднять DHCP-сервер (dnsmasq) на $DASH_IFACE?" y
@@ -257,10 +269,10 @@ need_pkgs python3 python3-venv iputils-ping iproute2
 
 say "Файлы в $INSTALL_DIR"
 install -d -m 755 "$INSTALL_DIR" "$DASH_HOSTS_DIR"
-install -m 755 "$SRC/pxe-dash.py" "$SRC/pxe-dhcp-hook" "$SRC/pxe-dash-prune" "$INSTALL_DIR/"
+install -m 755 "$SRC/pxe-dash.py" "$SRC/pxe-dhcp-hook" "$SRC/pxe-dash-prune" "$SRC/pxe-dhcp-fixed" "$INSTALL_DIR/"
 install -m 644 "$SRC/oui.tsv" "$INSTALL_DIR/"
 make_venv "$INSTALL_DIR"
-for f in pxe-dash.py pxe-dhcp-hook pxe-dash-prune; do set_shebang "$INSTALL_DIR/$f" "$INSTALL_DIR/venv/bin/python3"; done
+for f in pxe-dash.py pxe-dhcp-hook pxe-dash-prune pxe-dhcp-fixed; do set_shebang "$INSTALL_DIR/$f" "$INSTALL_DIR/venv/bin/python3"; done
 cfg=$INSTALL_DIR/.env
 {
   echo "# $APP: настройки (создано start.sh $(date '+%F %T')). После правки: systemctl restart $SERVICE"
@@ -291,7 +303,7 @@ if [ "$INSTALL_DHCP" = y ]; then
     elif systemctl is-active -q systemd-networkd 2>/dev/null; then
       printf '# %s (создано start.sh)\n[Match]\nName=%s\n\n[Network]\nAddress=%s\nConfigureWithoutCarrier=yes\n' \
         "$APP" "$DASH_IFACE" "$INSTALL_DHCP_ADDR" > "/etc/systemd/network/10-$APP-$DASH_IFACE.network"
-      networkctl reload 2>/dev/null || systemctl restart systemd-networkd
+      networkctl reload 2>/dev/null || sctl restart systemd-networkd
       sleep 2; [ -n "$(iface_cidr "$DASH_IFACE")" ] || { ip link set "$DASH_IFACE" up; ip addr add "$INSTALL_DHCP_ADDR" dev "$DASH_IFACE"; }
       echo "адрес $INSTALL_DHCP_ADDR -> /etc/systemd/network/10-$APP-$DASH_IFACE.network"
     elif command -v nmcli >/dev/null && systemctl is-active -q NetworkManager; then
@@ -311,11 +323,13 @@ if [ "$INSTALL_DHCP" = y ]; then
     echo "bind-dynamic"
     echo "port=0"
     echo "dhcp-authoritative"
+    # shellcheck disable=SC2153  # INSTALL_DHCP_END задаётся через ask/printf -v
     echo "dhcp-range=$INSTALL_DHCP_START,$INSTALL_DHCP_END,$MASK,$INSTALL_DHCP_LEASE"
     [ -n "$INSTALL_DHCP_GATEWAY" ] && echo "dhcp-option=option:router,$INSTALL_DHCP_GATEWAY"
     [ -n "$INSTALL_DHCP_DNS" ] && echo "dhcp-option=option:dns-server,$INSTALL_DHCP_DNS"
     echo "dhcp-leasefile=$DASH_LEASES"
     echo "dhcp-script=$INSTALL_DIR/pxe-dhcp-hook"
+    echo "dhcp-hostsfile=$FIXHOSTS"
     dnsmasq_renewal && echo "script-on-renewal"
     if [ "$INSTALL_DHCP_PXE" = y ]; then
       echo "# PXE-клиентам - опция 60 «PXEClient»: загрузчик спросит proxyDHCP (порт 4011) на этом же сервере"
@@ -324,27 +338,36 @@ if [ "$INSTALL_DHCP" = y ]; then
     fi
   } > "$DNSCONF"
   rm -f "$HOOKCONF"
+  if [ ! -f "$FIXHOSTS" ]; then printf '# закреплённых IP нет\n' > "$FIXHOSTS"; fi
+  chmod 644 "$FIXHOSTS"
   if ! dnsmasq --test --conf-dir=/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new >/dev/null 2>&1; then
     dnsmasq --test --conf-dir=/etc/dnsmasq.d,.dpkg-dist,.dpkg-old,.dpkg-new || true
     die "ошибка в конфиге dnsmasq ($DNSCONF)"
   fi
-  systemctl enable dnsmasq >/dev/null 2>&1; systemctl restart dnsmasq
+  sctl enable dnsmasq >/dev/null 2>&1; sctl restart dnsmasq
   echo "dnsmasq: $DNSCONF, раздаёт $INSTALL_DHCP_START - $INSTALL_DHCP_END"
 else
   rm -f "$DNSCONF"
   if command -v dnsmasq >/dev/null; then
+    printf '# закреплённых IP нет\n' > "$FIXHOSTS"; chmod 644 "$FIXHOSTS"
     cur=$(grep -rhsE '^[[:space:]]*dhcp-script[[:space:]]*=' /etc/dnsmasq.conf /etc/dnsmasq.d/ | head -1 | cut -d= -f2- | xargs || true)
+    havefix=$(grep -rhqsE "^[[:space:]]*dhcp-hostsfile[[:space:]]*=[[:space:]]*$FIXHOSTS$" /etc/dnsmasq.conf /etc/dnsmasq.d/ && echo 1 || true)
     if [ "$cur" = "$INSTALL_DIR/pxe-dhcp-hook" ]; then
       echo "хук уже подключён к dnsmasq"
       if dnsmasq_renewal && ! grep -rqsE '^[[:space:]]*script-on-renewal' /etc/dnsmasq.conf /etc/dnsmasq.d/; then
         echo "script-on-renewal" > "$HOOKCONF"
-        systemctl restart dnsmasq && echo "хук будет вызываться и при продлении аренды: $HOOKCONF"
+        sctl restart dnsmasq && echo "хук будет вызываться и при продлении аренды: $HOOKCONF"
+      fi
+      if [ -z "$havefix" ]; then
+        echo "dhcp-hostsfile=$FIXHOSTS" > "$HOOKCONF"
+        sctl restart dnsmasq && echo "закрепление IP подключено: $HOOKCONF"
       fi
     elif [ -n "$cur" ]; then
       warn "в dnsmasq уже другой dhcp-script ($cur) - история клиентов (vendor class, «впервые») заполняться не будет"
+      warn "закрепление IP не подключено - добавьте в dnsmasq: dhcp-hostsfile=$FIXHOSTS"
     else
-      { echo "dhcp-script=$INSTALL_DIR/pxe-dhcp-hook"; if dnsmasq_renewal; then echo "script-on-renewal"; fi; } > "$HOOKCONF"
-      systemctl restart dnsmasq && echo "хук подключён: $HOOKCONF"
+      { echo "dhcp-script=$INSTALL_DIR/pxe-dhcp-hook"; if dnsmasq_renewal; then echo "script-on-renewal"; fi; echo "dhcp-hostsfile=$FIXHOSTS"; } > "$HOOKCONF"
+      sctl restart dnsmasq && echo "хук и закрепление IP подключены: $HOOKCONF"
     fi
   else
     warn "dnsmasq не установлен - панели нечего показывать, пока аренды не появятся в $DASH_LEASES"
@@ -399,9 +422,9 @@ $(log_unit "$SERVICE")
 [Install]
 WantedBy=multi-user.target
 UNIT_END
-systemctl daemon-reload
-systemctl enable "$SERVICE" >/dev/null 2>&1
-systemctl restart "$SERVICE"
+sctl daemon-reload
+sctl enable "$SERVICE" >/dev/null 2>&1
+sctl restart "$SERVICE"
 if [ "$DASH_PRUNE_HOURS" != 0 ]; then
   cat > "$PUNIT" <<UNIT_END
 # $APP (создано start.sh)
@@ -425,28 +448,68 @@ OnUnitActiveSec=5min
 [Install]
 WantedBy=timers.target
 UNIT_END
-  systemctl daemon-reload
-  systemctl enable "$SERVICE-prune.timer" >/dev/null 2>&1
-  systemctl restart "$SERVICE-prune.timer"
+  sctl daemon-reload
+  sctl enable "$SERVICE-prune.timer" >/dev/null 2>&1
+  sctl restart "$SERVICE-prune.timer"
   echo "таймер чистки: $SERVICE-prune.timer (каждые 5 минут)"
 else
-  systemctl disable --now "$SERVICE-prune.timer" 2>/dev/null || true
-  rm -f "$PUNIT" "$PTIMER"; systemctl daemon-reload
+  sctl disable --now "$SERVICE-prune.timer" 2>/dev/null || true
+  rm -f "$PUNIT" "$PTIMER"; sctl daemon-reload
+fi
+
+# закреплённые IP -> dhcp-hostsfile dnsmasq: таймер раз в минуту (файл перечитывается SIGHUP)
+if command -v dnsmasq >/dev/null; then
+  cat > "$FUNIT" <<UNIT_END
+# $APP (создано start.sh). Настройки - $cfg
+[Unit]
+Description=$APP: apply pinned DHCP addresses to dnsmasq
+
+[Service]
+Type=oneshot
+ExecStart=$INSTALL_DIR/venv/bin/python3 -I $INSTALL_DIR/pxe-dhcp-fixed /var/lib/$SERVICE-labels/fixed $FIXHOSTS
+$(log_unit "$SERVICE-fixed")
+UNIT_END
+  cat > "$FTIMER" <<UNIT_END
+# $APP (создано start.sh)
+[Unit]
+Description=$APP: periodically apply pinned DHCP addresses
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target
+UNIT_END
+  sctl daemon-reload
+  sctl enable "$SERVICE-fixed.timer" >/dev/null 2>&1
+  sctl restart "$SERVICE-fixed.timer"
+  sctl start "$SERVICE-fixed.service" 2>/dev/null || "$INSTALL_DIR/venv/bin/python3" -I "$INSTALL_DIR/pxe-dhcp-fixed" \
+    "/var/lib/$SERVICE-labels/fixed" "$FIXHOSTS" 2>/dev/null || true
+  echo "закрепление IP: $FIXHOSTS (таймер $SERVICE-fixed.timer, раз в минуту)"
+else
+  sctl disable --now "$SERVICE-fixed.timer" 2>/dev/null || true
+  rm -f "$FUNIT" "$FTIMER"; sctl daemon-reload
 fi
 
 # ---------------------------------------------------------------- проверка
 say "Проверка"
-ok=0
-for i in $(seq 1 20); do
-  if "$INSTALL_DIR/venv/bin/python3" -c "import urllib.request,sys; urllib.request.urlopen(sys.argv[1], timeout=3)" \
-       "http://127.0.0.1:$DASH_PORT/api" 2>/dev/null; then ok=1; break; fi
-  sleep 1
-done
-if [ "$ok" = 1 ]; then
-  echo "${c_g}$SERVICE работает${c_0} (python из $INSTALL_DIR/venv)"
+if [ "$SYSTEMD" = 1 ]; then
+  ok=0
+  for _ in $(seq 1 20); do
+    if "$INSTALL_DIR/venv/bin/python3" -c "import urllib.request,sys; urllib.request.urlopen(sys.argv[1], timeout=3)" \
+         "http://127.0.0.1:$DASH_PORT/api" 2>/dev/null; then ok=1; break; fi
+    sleep 1
+  done
+  if [ "$ok" = 1 ]; then
+    echo "${c_g}$SERVICE работает${c_0} (python из $INSTALL_DIR/venv)"
+  else
+    systemctl --no-pager -l status "$SERVICE" | tail -15
+    die "$SERVICE не отвечает на порту $DASH_PORT"
+  fi
 else
-  systemctl --no-pager -l status "$SERVICE" | tail -15
-  die "$SERVICE не отвечает на порту $DASH_PORT"
+  warn "systemd не запущен (контейнер?): служба записана в $UNIT, но не запущена"
+  echo "Запуск вручную: $INSTALL_DIR/venv/bin/python3 -I $INSTALL_DIR/pxe-dash.py"
 fi
 echo
 echo "Адреса:"

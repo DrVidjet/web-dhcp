@@ -4,8 +4,11 @@
 Показывает аренды dnsmasq, находит BMC/IPMI (IPMI ping на UDP 623), PXE-клиентов (vendor class PXEClient),
 кто сейчас в сети (ARP), производителя по MAC, подписи; при желании - статус iVentoy.
 Только stdlib python3 (>= 3.7). Настройки - .env рядом со скриптом (пишет start.sh, все ключи - в .env.example) или DASH_*.
+Можно закрепить IP за клиентом (MAC): оставить текущий или вписать свой - пишет dhcp-host файл в DASH_FIXED_DIR,
+его подключает dnsmasq (dhcp-hostsdir, ставит start.sh); после рестарта dnsmasq клиент получит закреплённый адрес.
 """
 import html
+import ipaddress
 import json
 import logging
 import os
@@ -79,6 +82,72 @@ PROBE_INTERVAL = int(C.get("DASH_PROBE_INTERVAL", "60"))
 LABELS = os.path.join(C.get("DASH_LABELS_DIR") or os.environ.get("STATE_DIRECTORY", "/var/lib/web-dhcp-labels"),
                       "labels.json")
 labels_lock = threading.Lock()
+# закреплённые IP (MAC -> адрес): JSON рядом с подписями (StateDirectory), из него pxe-dhcp-fixed собирает
+# dhcp-hostsfile dnsmasq; пусто - вычислить от папки подписей
+FIXED_DIR = C.get("DASH_FIXED_DIR", "") or os.path.join(os.path.dirname(LABELS), "fixed")
+fixed_lock = threading.Lock()
+
+def read_fixed():
+    """MAC -> закреплённый IP (из имени файла <mac>.json и его содержимого {"ip": "..."})."""
+    out = {}
+    if not FIXED_DIR:
+        return out
+    try:
+        names = os.listdir(FIXED_DIR)
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(FIXED_DIR, n), encoding="utf-8") as f:
+                d = json.load(f)
+            out[n[:-5].lower()] = str(d.get("ip", ""))
+        except (OSError, ValueError) as ex:
+            warn_once("fixed:" + n, "закрепление %s не прочитано: %s", os.path.join(FIXED_DIR, n), ex)
+    return out
+
+
+def check_ip_free(mac, ip):
+    """Адрес уже закреплён за другим клиентом или выдан dnsmasq?"""
+    for m, fip in read_fixed().items():
+        if fip == ip and m != mac:
+            raise ValueError("этот IP уже закреплён за %s" % m)
+    leases = read_leases()
+    taken = {lease["ip"]: m for m, lease in leases.items()}
+    holder = taken.get(ip)
+    if holder and holder != mac:
+        raise ValueError("этот IP сейчас в аренде у %s" % holder)
+
+
+def set_fixed(mac, ip):
+    """Закрепить IP за MAC (ip="" - убрать закрепление): пишет <MAC>.json рядом с подписями."""
+    mac = mac.lower().strip()
+    if len(mac) != 17 or any(c not in "0123456789abcdef:" for c in mac):
+        raise ValueError("bad mac")
+    ip = str(ip).strip()
+    if ip:
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            raise ValueError("плохой адрес: %r" % ip)
+        if a.version != 4:
+            raise ValueError("нужен IPv4")
+        check_ip_free(mac, ip)
+    with fixed_lock:
+        os.makedirs(FIXED_DIR, exist_ok=True)
+        path = os.path.join(FIXED_DIR, mac + ".json")
+        if ip:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"mac": mac, "ip": ip}, f)
+            os.replace(tmp, path)
+        else:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+    return ip
 
 
 def read_labels():
@@ -169,9 +238,14 @@ def read_leases():
             for line in f:
                 p = line.split()
                 # a client can hold several leases: keep the newest one
-                if len(p) >= 4 and int(p[0]) > leases.get(p[1].lower(), {}).get("expires", 0):
-                    leases[p[1].lower()] = {"expires": int(p[0]), "ip": p[2],
-                                            "hostname": "" if p[3] == "*" else p[3]}
+                if len(p) >= 4:
+                    try:
+                        exp = int(p[0])
+                    except ValueError:
+                        continue  # dnsmasq дописывает комментарии/мусор при сбое - пропускаем
+                    if exp > leases.get(p[1].lower(), {}).get("expires", 0):
+                        leases[p[1].lower()] = {"expires": exp, "ip": p[2],
+                                                "hostname": "" if p[3] == "*" else p[3]}
     except FileNotFoundError:
         pass
     return leases
@@ -230,14 +304,15 @@ def iventoy_status():
 
 def collect():
     leases, hosts, arp, labels = read_leases(), read_hosts(), read_arp(), read_labels()
+    fixed = read_fixed()
     now = int(time.time())
     rows = []
-    for mac in set(leases) | set(hosts):
-        l, h = leases.get(mac, {}), hosts.get(mac, {})
-        if not h and not (l and l["expires"] > now):
+    for mac in set(leases) | set(hosts) | set(fixed):
+        lease, host = leases.get(mac, {}), hosts.get(mac, {})
+        if not host and not (lease and lease["expires"] > now) and not fixed.get(mac):
             continue  # forgotten by pxe-dash-prune, only a stale lease line is left
-        ip = l.get("ip") or h.get("ip", "")
-        vc = h.get("vendor_class", "")
+        ip = lease.get("ip") or host.get("ip") or fixed.get(mac, "")
+        vc = host.get("vendor_class", "")
         with lock:
             is_bmc = ipmi_cache.get(ip, (False, 0))[0]
         if is_bmc:
@@ -248,15 +323,15 @@ def collect():
             kind = "OS"  # DHCP-клиент без PXEClient (PXE-загрузчик всегда его шлёт)
         rows.append({
             "mac": mac, "label": labels.get(mac, ""), "ip": ip, "kind": kind, "vendor_class": vc,
-            "hostname": l.get("hostname") or h.get("hostname") or h.get("supplied_hostname", ""),
+            "fixed_ip": fixed.get(mac, ""),
+            "hostname": lease.get("hostname") or host.get("hostname") or host.get("supplied_hostname", ""),
             "vendor": OUI.get(mac.replace(":", "")[:6], ""),
             "online": arp.get(ip) == mac,
-            "lease": "active" if l and l["expires"] > now else "expired",
-            "expires": l.get("expires", 0), "last_seen": h.get("last_seen", 0),
-            "first_seen": h.get("first_seen", 0),
+            "lease": "active" if lease and lease["expires"] > now else "expired",
+            "expires": lease.get("expires", 0), "last_seen": host.get("last_seen", 0),
+            "first_seen": host.get("first_seen", 0),
         })
-    rows.sort(key=lambda r: (r["kind"] != "BMC / IPMI", r["lease"] != "active",
-                             tuple(int(x) for x in r["ip"].split(".")) if r["ip"] else ()))
+    rows.sort(key=lambda r: (r["kind"] != "BMC / IPMI", r["lease"] != "active", ip_key(r["ip"])))
     return rows
 
 
@@ -273,7 +348,8 @@ def prober():
                     log.info("BMC/IPMI: %s отвечает на UDP 623", ip)
                 elif was and not res:
                     log.info("BMC/IPMI: %s перестал отвечать на UDP 623", ip)
-            log.debug("опрос IPMI: адресов %d, BMC %d", len(ips), sum(ipmi_cache[ip][0] for ip in ips))
+            log.debug("опрос IPMI: адресов %d, BMC %d", len(ips),
+                      sum(1 for ip in ips if ipmi_cache.get(ip, (False,))[0]))
         except Exception:
             log.exception("опрос IPMI")
         time.sleep(PROBE_INTERVAL)
@@ -283,87 +359,140 @@ def fmt_time(ts):
     return time.strftime("%d.%m %H:%M:%S", time.localtime(ts)) if ts else ""
 
 
-PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
-<title>{title}</title>
+def ip_key(ip):
+    """Ключ сортировки адреса; нечисловой/пустой адрес - в конец."""
+    try:
+        return tuple(int(x) for x in ip.split("."))
+    except ValueError:
+        return ()
+
+
+def numstr(t):
+    return str(t) if t else ""
+
+
+PAGE = r"""<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%%title%%</title>
 <style>
-body{{font-family:system-ui,sans-serif;margin:24px;background:#f6f7f9;color:#222}}
-h1{{font-size:20px;margin:0 0 4px}}
-.head{{display:flex;justify-content:space-between;align-items:baseline}} .srv{{font-size:15px}} .sub{{color:#666;margin-bottom:16px}}
-table{{border-collapse:collapse;width:100%;background:#fff;box-shadow:0 1px 3px #0002}}
-th,td{{padding:7px 10px;border-bottom:1px solid #e5e7eb;text-align:left;font-size:14px}}
-th{{background:#eef0f3;font-weight:600}} tr.bmc td{{background:#fff8e6}}
-.on{{color:#0a7d2c;font-weight:600}} .off{{color:#999}} .exp{{color:#999}}
-.box{{display:inline-block;background:#fff;padding:8px 14px;margin:0 10px 14px 0;box-shadow:0 1px 3px #0002}}
-code{{font-size:13px}}
-td.lbl{{cursor:pointer;font-weight:600;min-width:90px}} td.lbl:hover{{background:#eaf2fb}}
-td.lbl:empty::after{{content:"✎";color:#bbb;font-weight:normal}}
-th.s{{cursor:pointer;user-select:none;white-space:nowrap}} th.s:hover{{background:#e2e6ec}}
-th.s[data-dir="1"]::after{{content:" ▲"}} th.s[data-dir="-1"]::after{{content:" ▼"}}
-.flt{{margin:0 0 10px;font-size:14px}} .flt label{{cursor:pointer}} .flt .cnt{{color:#666;margin-left:10px}}
-</style></head><body>
-<div class="head"><h1>{title}</h1>
-<div class="srv">{srv}</div></div>
-<div class="sub">Обновляется каждые 15 секунд. IPMI определяется опросом UDP 623 раз в минуту.</div>
-{boxes}<div class="box">Аренд активно: <b>{active}</b>, BMC найдено: <b>{bmcs}</b></div>
-<div class="flt"><label><input type="checkbox" id="onlyon"> Только те, что в сети</label><span class="cnt" id="cnt"></span>
-<span class="cnt">Сортировка — щелчок по заголовку столбца (ещё раз — в обратную сторону, третий — как было).</span></div>
-<table id="t"><thead><tr><th class="s" title="Щелчок по ячейке - изменить подпись">Имя</th><th class="s">Тип</th><th class="s">IP</th><th class="s">MAC</th><th class="s">Производитель</th><th class="s">Hostname</th>
-<th class="s">Vendor class</th><th class="s">В сети</th><th class="s">Аренда до</th><th class="s">Последний запрос</th><th class="s">Впервые</th></tr></thead>
-<tbody>{rows}</tbody></table>
+:root{--bg:#f4f6fb;--card:#fff;--fg:#1f2430;--muted:#6b7280;--line:#e6e9f0;--accent:#4f46e5;--accent2:#6366f1;--ok:#16a34a;--warn:#d97706;--off:#9ca3af;--bmc:#fff7e6;--shadow:0 1px 2px rgba(16,24,40,.06),0 8px 24px rgba(16,24,40,.06)}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--fg:#e6e8ee;--muted:#9aa3b2;--line:#262b36;--bmc:#2a2214;--off:#6b7280;--shadow:0 1px 2px rgba(0,0,0,.4),0 8px 24px rgba(0,0,0,.35)}}
+*{box-sizing:border-box}
+body{margin:0;padding:28px 18px 60px;background:radial-gradient(1200px 600px at 20% -10%,rgba(99,102,241,.12),transparent),var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1500px;margin:0 auto}
+.head{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:flex-end;justify-content:space-between;margin-bottom:6px}
+h1{font-size:24px;letter-spacing:-.02em;margin:0}
+.srv{color:var(--muted);font-size:14px;display:flex;flex-wrap:wrap;gap:4px 16px}
+.srv b{color:var(--fg)} .srv a{color:var(--accent);text-decoration:none} .srv a:hover{text-decoration:underline}
+.sub{color:var(--muted);font-size:13px;margin:2px 0 18px}
+.cards{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 18px;box-shadow:var(--shadow)}
+.stat{min-width:118px} .stat .n{font-size:26px;font-weight:700;letter-spacing:-.03em} .stat .t{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.chip{display:inline-flex;gap:8px;align-items:center;font-size:14px}
+table{width:100%;border-collapse:separate;border-spacing:0;font-size:14px}
+thead th{position:sticky;top:0;z-index:1;background:var(--card);border-bottom:1px solid var(--line);padding:11px 12px;text-align:left;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);white-space:nowrap}
+th.s{cursor:pointer;user-select:none} th.s:hover{color:var(--accent)}
+th.s[data-dir="1"]::after{content:" ▲"} th.s[data-dir="-1"]::after{content:" ▼"}
+tbody td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:middle}
+tbody tr:hover td{background:rgba(99,102,241,.05)}
+tbody tr:last-child td{border-bottom:none}
+tr.bmc td{background:var(--bmc)} tr.bmc:hover td{background:var(--bmc)}
+.lbl{cursor:pointer;font-weight:600;min-width:90px;border-radius:8px} .lbl:hover{outline:2px dashed var(--accent2);outline-offset:-2px}
+.lbl:empty::after{content:"✎";color:var(--off);font-weight:400}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+.ip{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.ip a{color:var(--accent);text-decoration:none;font-weight:600}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.b-os{background:rgba(107,114,128,.14);color:var(--muted)}
+.b-pxe{background:rgba(79,70,229,.14);color:var(--accent2)}
+.b-bmc{background:rgba(217,119,6,.16);color:var(--warn)}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.dot.on{background:var(--ok);box-shadow:0 0 0 3px rgba(22,163,74,.18)} .dot.off{background:var(--off)}
+.on-t{color:var(--ok);font-weight:600} .off-t{color:var(--off)}
+.exp{color:var(--off)}
+.pin{border:1px solid var(--line);background:transparent;color:var(--off);border-radius:8px;cursor:pointer;font-size:13px;line-height:1;padding:4px 6px;margin-left:2px;transition:.15s}
+.pin:hover{border-color:var(--accent);color:var(--accent)}
+.pin.set{color:var(--warn);border-color:rgba(217,119,6,.4);background:rgba(217,119,6,.1)}
+.fixed{font-size:11px;color:var(--warn);font-weight:600;white-space:nowrap}
+.flt{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:0 0 12px;font-size:14px}
+.flt label{display:inline-flex;gap:7px;align-items:center;cursor:pointer;user-select:none}
+.flt input[type=search]{flex:1;min-width:220px;max-width:380px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--fg);font:inherit}
+.flt input[type=search]:focus{outline:2px solid var(--accent2);outline-offset:1px}
+.cnt{color:var(--muted)} .hint{color:var(--muted);font-size:12px}
+.tblcard{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);overflow:auto;max-height:calc(100vh - 340px)}
+</style></head><body><div class="wrap">
+<div class="head"><h1>%%title%%</h1><div class="srv">%%srv%%</div></div>
+<div class="sub">Обновляется каждые 15 секунд · IPMI (UDP 623) проверяется раз в минуту · 📌 рядом с IP — закрепить текущий адрес или вписать свой</div>
+<div class="cards">%%boxes%%
+<div class="card stat"><div class="n">%%active%%</div><div class="t">активных аренд</div></div>
+<div class="card stat"><div class="n">%%bmcs%%</div><div class="t">BMC / IPMI</div></div>
+<div class="card stat"><div class="n">%%pins%%</div><div class="t">закреплено IP</div></div>
+</div>
+<div class="flt"><input type="search" id="q" placeholder="Поиск: имя, IP, MAC, hostname, производитель…">
+<label><input type="checkbox" id="onlyon"> Только те, что в сети</label>
+<span class="cnt" id="cnt"></span></div>
+<div class="tblcard"><table id="t"><thead><tr><th class="s" title="Щелчок по ячейке — изменить подпись">Имя</th><th class="s">Тип</th><th class="s">IP</th><th class="s">MAC</th><th class="s">Производитель</th><th class="s">Hostname</th><th class="s">Vendor class</th><th class="s">В сети</th><th class="s">Аренда до</th><th class="s">Последний запрос</th><th class="s">Впервые</th></tr></thead>
+<tbody>%%rows%%</tbody></table></div>
 <script>
-let editing = false;
-document.querySelectorAll("td.lbl").forEach(td => td.onclick = async () => {{
-  editing = true;
-  const v = prompt("Подпись для " + td.dataset.mac + " (пусто - убрать):", td.textContent);
-  if (v !== null) {{
-    const r = await fetch("/api/label", {{method: "POST", headers: {{"Content-Type": "application/json"}},
-                                         body: JSON.stringify({{mac: td.dataset.mac, label: v}})}});
-    if (r.ok) td.textContent = v.trim().replace(/\\s+/g, " "); else alert("Не сохранилось: HTTP " + r.status);
-  }}
-  editing = false;
-}});
-// сортировка и фильтр; состояние в localStorage, чтобы пережить автообновление
-const tb = document.querySelector("#t tbody"), ths = [...document.querySelectorAll("#t th.s")];
-const orig = [...tb.rows];
-const st = JSON.parse(localStorage.getItem("pxeView") || "{{}}");
-if (st.onlyOn === undefined) st.onlyOn = true;
-const coll = new Intl.Collator("ru", {{numeric: true, sensitivity: "base"}});
-const key = (tr, i) => {{ const c = tr.cells[i]; return c ? (c.dataset.v !== undefined ? c.dataset.v : c.textContent.trim()) : ""; }};
-function render() {{
-  localStorage.setItem("pxeView", JSON.stringify(st));
-  ths.forEach((th, i) => th.dataset.dir = i === st.col ? st.dir : "");
-  let rows = orig.slice();
-  if (st.col !== undefined && st.dir) {{
-    rows.sort((a, b) => {{
-      const x = key(a, st.col), y = key(b, st.col);
-      if (x === "" || y === "") return (x === "") - (y === "");  // пустые всегда внизу
-      const nx = Number(x), ny = Number(y);
-      const r = (!isNaN(nx) && !isNaN(ny)) ? nx - ny : coll.compare(x, y);
-      return r * st.dir;
-    }});
-  }}
-  let shown = 0;
-  rows.forEach(tr => {{
-    const hide = st.onlyOn && tr.dataset.on === "0";
-    tr.style.display = hide ? "none" : "";
-    if (!hide && tr.dataset.on !== undefined) shown++;
+let editing=false;
+async function api(path,obj){
+  const r=await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(obj)});
+  if(!r.ok){let m="HTTP "+r.status;try{m=(await r.json()).error||m}catch(e){}throw new Error(m)}
+  return r.json();
+}
+document.querySelectorAll("td.lbl").forEach(td=>td.onclick=async()=>{
+  editing=true;
+  const v=prompt("Подпись для "+td.dataset.mac+" (пусто — убрать):",td.textContent);
+  if(v!==null){try{await api("/api/label",{mac:td.dataset.mac,label:v});td.textContent=v.trim().replace(/\s+/g," ")}catch(e){alert("Не сохранилось: "+e.message)}}
+  editing=false;
+});
+document.querySelectorAll("button.pin").forEach(b=>b.onclick=async()=>{
+  editing=true;
+  const cur=b.dataset.fixed||b.dataset.ip||"";
+  const v=prompt("Закрепить IP за "+b.dataset.mac+"\nEnter — текущий"+(cur?" "+cur:"")+", пусто — снять закрепление, или впишите свой:",cur);
+  if(v!==null){try{await api("/api/fix",{mac:b.dataset.mac,ip:v.trim()});location.reload()}catch(e){alert("Не сохранено: "+e.message);editing=false}}
+  else editing=false;
+});
+const tb=document.querySelector("#t tbody"),ths=[...document.querySelectorAll("#t th.s")];
+const orig=[...tb.rows],q=document.getElementById("q");
+const st=JSON.parse(localStorage.getItem("pxeView")||"{}");
+if(st.onlyOn===undefined)st.onlyOn=true;
+const coll=new Intl.Collator("ru",{numeric:true,sensitivity:"base"});
+const key=(tr,i)=>{const c=tr.cells[i];return c?(c.dataset.v!==undefined?c.dataset.v:c.textContent.trim()):""};
+function render(){
+  localStorage.setItem("pxeView",JSON.stringify(st));
+  ths.forEach((th,i)=>th.dataset.dir=i===st.col?st.dir:"");
+  let rows=orig.slice();
+  if(st.col!==undefined&&st.dir)rows.sort((a,b)=>{
+    const x=key(a,st.col),y=key(b,st.col);
+    if(x===""||y==="")return(x==="")-(y==="");
+    const nx=Number(x),ny=Number(y);
+    const r=(!isNaN(nx)&&!isNaN(ny))?nx-ny:coll.compare(x,y);
+    return r*st.dir;
+  });
+  const needle=(q.value||"").trim().toLowerCase();
+  let shown=0;
+  rows.forEach(tr=>{
+    const hide=(st.onlyOn&&tr.dataset.on==="0")||(needle!==""&&!(tr.dataset.search||"").includes(needle));
+    tr.style.display=hide?"none":"";
+    if(!hide&&tr.dataset.on!==undefined)shown++;
     tb.appendChild(tr);
-  }});
-  const total = orig.filter(tr => tr.dataset.on !== undefined).length;
-  document.getElementById("cnt").textContent = "показано " + shown + " из " + total;
-}}
-ths.forEach((th, i) => th.onclick = () => {{
-  if (st.col !== i) {{ st.col = i; st.dir = 1; }}
-  else if (st.dir === 1) st.dir = -1;
-  else {{ delete st.col; delete st.dir; }}
+  });
+  const total=orig.filter(tr=>tr.dataset.on!==undefined).length;
+  document.getElementById("cnt").textContent="показано "+shown+" из "+total;
+}
+ths.forEach((th,i)=>th.onclick=()=>{
+  if(st.col!==i){st.col=i;st.dir=1}
+  else if(st.dir===1)st.dir=-1;
+  else{delete st.col;delete st.dir}
   render();
-}});
-const cb = document.getElementById("onlyon");
-cb.checked = st.onlyOn;
-cb.onchange = () => {{ st.onlyOn = cb.checked; render(); }};
+});
+const cb=document.getElementById("onlyon");cb.checked=st.onlyOn;
+cb.onchange=()=>{st.onlyOn=cb.checked;render()};
+q.oninput=render;
 render();
-setInterval(() => {{ if (!editing) location.reload(); }}, 15000);
-</script></body></html>"""
+setInterval(()=>{if(!editing)location.reload()},15000);
+</script></div></body></html>"""
 
 DHCP_MODES = {0: "Internal", 1: "External", 2: "ExternalNet", 3: "Proxy", 4: "ProxyNet"}
 
@@ -385,7 +514,7 @@ class Handler(BaseHTTPRequestHandler):
         log.debug("%s %s", self.client_address[0], fmt % a)
 
     def do_POST(self):
-        if self.path != "/api/label":
+        if self.path not in ("/api/label", "/api/fix"):
             self.send_error(404)
             return
         try:
@@ -393,13 +522,19 @@ class Handler(BaseHTTPRequestHandler):
             if n > 4096:
                 raise ValueError("too big")
             d = json.loads(self.rfile.read(n) or b"{}")
-            old = set_label(d.get("mac", ""), d.get("label", ""))
-            if old is not None:
-                log.info("%s: подпись %s: «%s» -> «%s»", self.client_address[0], str(d.get("mac", "")).lower().strip(),
-                         old, " ".join(str(d.get("label", "")).split())[:100])
-            code, body = 200, b'{"ok": true}'
+            if self.path == "/api/label":
+                old = set_label(d.get("mac", ""), d.get("label", ""))
+                if old is not None:
+                    log.info("%s: подпись %s: «%s» -> «%s»", self.client_address[0], str(d.get("mac", "")).lower().strip(),
+                             old, " ".join(str(d.get("label", "")).split())[:100])
+                code, body = 200, b'{"ok": true}'
+            else:
+                ip = set_fixed(d.get("mac", ""), d.get("ip", ""))
+                log.info("%s: закрепление %s: %s", self.client_address[0], str(d.get("mac", "")).lower().strip(),
+                         "«%s»" % ip if ip else "убрано")
+                code, body = 200, json.dumps({"ok": True, "ip": ip}).encode()
         except Exception as ex:
-            log.warning("%s: подпись не сохранена: %s", self.client_address[0], ex)
+            log.warning("%s: %s: %s", self.client_address[0], self.path, ex)
             code, body = 400, json.dumps({"error": str(ex)}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -408,30 +543,49 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path not in ("/api", "/", "/index.html"):
+            self.send_error(404)
+            return
         rows = collect()
-        if self.path.startswith("/api"):
+        if self.path == "/api":
             body = json.dumps(rows, ensure_ascii=False).encode()
             ctype = "application/json"
-        elif self.path in ("/", "/index.html"):
+        else:
             iv = iventoy_status() if IVENTOY_PORT else {}
+            e = html.escape
             trs = []
             for r in rows:
-                e = html.escape
                 ip = e(r["ip"])
-                if r["kind"] == "BMC / IPMI":
+                if r["kind"] == "BMC / IPMI" and r["ip"]:
                     ip = '<a href="https://%s/" target="_blank" rel="noopener">%s</a>' % (ip, ip)
-                ipv = "".join("%03d" % int(x) for x in r["ip"].split(".")) if r["ip"] else ""
-                tv = lambda t: str(t) if t else ""
+                try:
+                    ipv = "".join("%03d" % int(x) for x in r["ip"].split(".")) if r["ip"] else ""
+                except ValueError:
+                    ipv = ""
+                fx = r["fixed_ip"]
+                fixed = (' <span class="fixed" title="статическая аренда dnsmasq">%s</span>' % e(fx)) if fx else ""
+                pin_cls = " set" if fx else ""
+                pin_title = e("Закреплён: %s — изменить или снять" % fx if fx else "Закрепить IP: текущий или свой")
+                badge = {"BMC / IPMI": "b-bmc", "PXE boot": "b-pxe"}.get(r["kind"], "b-os")
+                online = r["online"]
+                search = " ".join((r["label"], r["kind"], r["ip"], r["mac"], r["vendor"], r["hostname"],
+                                   r["vendor_class"])).lower()
                 trs.append(
-                    '<tr class="%s" data-on="%d"><td class="lbl" data-mac="%s">%s</td><td>%s</td><td data-v="%s">%s</td><td><code>%s</code></td><td>%s</td><td>%s</td>'
-                    '<td>%s</td><td class="%s" data-v="%d">%s</td><td class="%s" data-v="%s">%s</td><td data-v="%s">%s</td><td data-v="%s">%s</td></tr>' % (
-                        "bmc" if r["kind"] == "BMC / IPMI" else "", 1 if r["online"] else 0,
-                        e(r["mac"]), e(r["label"]), e(r["kind"]), ipv, ip, e(r["mac"]),
+                    '<tr class="%s" data-on="%d" data-search="%s">'
+                    '<td class="lbl" data-mac="%s">%s</td><td><span class="badge %s">%s</span></td>'
+                    '<td data-v="%s"><span class="ip">%s%s<button class="pin%s" data-mac="%s" data-ip="%s" '
+                    'data-fixed="%s" title="%s">📌</button></span></td><td><code>%s</code></td>'
+                    '<td>%s</td><td>%s</td><td>%s</td>'
+                    '<td class="%s" data-v="%d"><span class="dot %s"></span> %s</td>'
+                    '<td class="%s" data-v="%s">%s</td><td data-v="%s">%s</td><td data-v="%s">%s</td></tr>' % (
+                        "bmc" if r["kind"] == "BMC / IPMI" else "", 1 if online else 0, e(search),
+                        e(r["mac"]), e(r["label"]), badge, e(r["kind"]), ipv, ip, fixed, pin_cls,
+                        e(r["mac"]), e(r["ip"]), e(fx), pin_title, e(r["mac"]),
                         e(r["vendor"]), e(r["hostname"]), e(r["vendor_class"]),
-                        "on" if r["online"] else "off", 1 if r["online"] else 0, "да" if r["online"] else "нет",
-                        "" if r["lease"] == "active" else "exp", tv(r["expires"]), fmt_time(r["expires"]),
-                        tv(r["last_seen"]), fmt_time(r["last_seen"]), tv(r["first_seen"]), fmt_time(r["first_seen"])))
-            e = html.escape
+                        "on-t" if online else "off-t", 1 if online else 0, "on" if online else "off",
+                        "да" if online else "нет",
+                        "" if r["lease"] == "active" else "exp", numstr(r["expires"]), fmt_time(r["expires"]),
+                        numstr(r["last_seen"]), fmt_time(r["last_seen"]), numstr(r["first_seen"]), fmt_time(r["first_seen"])))
             host = self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]") or SERVER_ADDR or "127.0.0.1"
             srv = []
             if SERVER_ADDR:
@@ -441,23 +595,22 @@ class Handler(BaseHTTPRequestHandler):
                 srv.append('IPMI сервера: <a href="%s" target="_blank" rel="noopener"><b>%s</b></a>' % (e(IPMI_URL), e(ipmi_name)))
             boxes = ""
             if IVENTOY_PORT:
-                boxes += ('<div class="box">iVentoy: <b>%s</b>, режим DHCP: <b>%s</b> &nbsp;\n'
-                          '<a href="http://%s:%s/" target="_blank" rel="noopener">веб-интерфейс iVentoy</a></div>\n') % (
+                boxes += ('<div class="card chip">iVentoy: <b>%s</b> · режим DHCP: <b>%s</b> · '
+                          '<a href="http://%s:%s/" target="_blank" rel="noopener">веб-интерфейс</a></div>\n') % (
                     e(str(iv.get("status", "нет ответа"))), DHCP_MODES.get(iv.get("dhcp_mode"), "?"), e(host), e(IVENTOY_PORT))
             if SHARE_URL or SMB_PATH:
-                boxes += '<div class="box">%s%s</div>\n' % (
+                boxes += '<div class="card chip">%s%s</div>\n' % (
                     '<a href="%s" target="_blank" rel="noopener">Общая папка</a>' % e(SHARE_URL.replace("{host}", host)) if SHARE_URL else "Общая папка",
                     ": <code>%s</code>" % e(SMB_PATH) if SMB_PATH else "")
-            body = PAGE.format(
-                title=e(TITLE), srv=" &nbsp;&nbsp; ".join(srv), boxes=boxes,
-                active=sum(r["lease"] == "active" for r in rows),
-                bmcs=sum(r["kind"] == "BMC / IPMI" for r in rows),
-                rows="\n".join(trs) or '<tr><td colspan="11">Пока нет ни одной аренды</td></tr>',
-            ).encode()
+            body = (PAGE.replace("%%title%%", e(TITLE))
+                    .replace("%%srv%%", " · ".join(srv))
+                    .replace("%%boxes%%", boxes)
+                    .replace("%%active%%", str(sum(r["lease"] == "active" for r in rows)))
+                    .replace("%%bmcs%%", str(sum(r["kind"] == "BMC / IPMI" for r in rows)))
+                    .replace("%%pins%%", str(sum(1 for r in rows if r["fixed_ip"])))
+                    .replace("%%rows%%", "\n".join(trs) or '<tr><td colspan="11" class="cnt">Пока нет ни одной аренды</td></tr>')
+                    ).encode()
             ctype = "text/html; charset=utf-8"
-        else:
-            self.send_error(404)
-            return
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -466,7 +619,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    log.info("запуск: %s:%d, интерфейс %s, аренды %s, история %s, уровень лога %s", LISTEN[0], LISTEN[1],
-             IFACE or "все", LEASES, HOSTS_DIR, logging.getLevelName(logging.getLogger().level))
+    log.info("запуск: %s:%d, интерфейс %s, аренды %s, история %s, закрепления %s, уровень лога %s", LISTEN[0], LISTEN[1],
+             IFACE or "все", LEASES, HOSTS_DIR, FIXED_DIR or "выключены",
+             logging.getLevelName(logging.getLogger().level))
     threading.Thread(target=prober, daemon=True).start()
     Server(LISTEN, Handler).serve_forever()

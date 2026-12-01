@@ -42,7 +42,18 @@ log = logging.getLogger("pxe-dash-prune")
 HOSTS_DIR = C.get("DASH_HOSTS_DIR", "/var/lib/web-dhcp/hosts")
 IFACE = C.get("DASH_IFACE", "")
 ARP_FILE = C.get("DASH_ARP_FILE", "/proc/net/arp")
+FIXED_DIR = C.get("DASH_FIXED_DIR") or "/var/lib/%s-labels/fixed" % C.get("INSTALL_SERVICE", "web-dhcp")
 MAX_AGE = int(float(C.get("DASH_PRUNE_HOURS", "24")) * 3600)
+
+
+def pinned():
+    """MAC с закреплённым IP (файл <MAC>.json в DASH_FIXED_DIR) - их не забываем."""
+    if not FIXED_DIR:
+        return set()
+    try:
+        return {n[:-5].lower() for n in os.listdir(FIXED_DIR) if n.endswith(".json")}
+    except OSError:
+        return set()
 
 
 def online_macs():
@@ -80,6 +91,7 @@ def main():
         log.debug("нет папки %s - чистить нечего", HOSTS_DIR)
         return 0
     seen = online_macs()
+    pins = pinned()
     kept = forgot = 0
     for name in names:
         if not name.endswith(".json"):
@@ -102,6 +114,9 @@ def main():
             if not dry:
                 host["last_online"] = now
                 save(path, host)
+        elif mac in pins:
+            kept += 1  # IP закреплён - клиент остаётся, даже если давно не появлялся
+            log.debug("%s %s: закреплён IP, не забываю", mac, host.get("ip", ""))
         elif now - last > MAX_AGE:
             forgot += 1
             log.info("%s %s %s (%s), последний раз %s", "забыл бы (--dry-run)" if dry else "забыт", mac,

@@ -1,5 +1,7 @@
 # web-dhcp — веб-панель клиентов DHCP-сети
 
+[![CI](https://github.com/DrVidjet/web-dhcp/actions/workflows/ci.yml/badge.svg)](https://github.com/DrVidjet/web-dhcp/actions/workflows/ci.yml)
+
 Это страница со всеми клиентами сети, которым dnsmasq выдаёт адреса по DHCP. На ней видно, кто сейчас в сети,
 кто загружается по PXE, у кого BMC (IPMI), а также производитель по MAC. Строкам можно давать подписи.
 Сервер написан на Python 3 только со стандартной библиотекой. При желании `start.sh` сам поднимет и DHCP-сервер
@@ -7,10 +9,26 @@
 
 ## Быстрый старт
 
-На Debian 10, 11, 12 или 13 (можно на голую систему):
+На Debian 10, 11, 12 или 13 (можно на голую систему) — одной командой, без `git clone`:
 
 ```bash
-git clone <этот репозиторий> web-dhcp && cd web-dhcp
+curl -fsSL https://raw.githubusercontent.com/DrVidjet/web-dhcp/HEAD/install.sh | sudo bash
+```
+
+Установщик скачивает архив проекта во временную папку и запускает `start.sh`; вопросы задаются через
+терминал. Параметры передаются так:
+
+```bash
+curl -fsSL …/install.sh | sudo bash -s -- -y           # без вопросов
+curl -fsSL …/install.sh | sudo bash -s -- --uninstall
+```
+
+Обновление — та же команда (ответы возьмутся из прошлой установки).
+
+Из клона:
+
+```bash
+git clone https://github.com/DrVidjet/web-dhcp web-dhcp && cd web-dhcp
 cp .env.example .env     # по желанию: поправить значения по умолчанию (все настройки - в этом файле)
 sudo ./start.sh
 ```
@@ -26,6 +44,8 @@ sudo ./start.sh
   - создаст `/etc/dnsmasq.d/<служба>.conf` с диапазоном, сроком аренды, шлюзом и DNS, по желанию — с опцией 60
     «PXEClient» для proxyDHCP (например, iVentoy);
 - если dnsmasq уже раздаёт адреса, его конфиг не тронет, а только подключит свой хук (`dhcp-script`);
+- подключит к dnsmasq `dhcp-hostsfile` для закреплённых IP и поставит таймер `<служба>-fixed.timer`
+  (раз в минуту переносит закрепления в конфиг и перечитывает dnsmasq);
 - скопирует программу в папку установки (по умолчанию `/opt/web-dhcp`) и создаст там **виртуальное окружение
   `venv`**: служба, хук и чистка запускаются только из него;
 - создаст и запустит службу systemd и таймер чистки, проверит, что страница отвечает, и покажет адреса;
@@ -56,6 +76,11 @@ sudo ./start.sh --uninstall         # убрать службу, таймер, �
 - **Производитель** берётся по OUI из `oui.tsv` (полная база IEEE). Для частых производителей есть короткие имена.
 - **Подписи:** щелчок по ячейке «Имя» задаёт подпись для MAC. Подписи хранятся в `StateDirectory` службы
   (`/var/lib/private/<служба>-labels/labels.json`).
+- **Закрепление IP:** кнопка 📌 рядом с IP — оставить текущий адрес (Enter) или вписать свой; пусто — снять
+  закрепление. Это статическая аренда dnsmasq (`dhcp-host`): JSON лежит рядом с подписями, `pxe-dhcp-fixed`
+  раз в минуту собирает из него `dhcp-hostsfile` и перечитывает dnsmasq. Закреплённые клиенты не забываются чисткой.
+  Занятый адрес (в аренде у другого или уже закреплённый) не принимается.
+- **Поиск** по имени, IP, MAC, hostname и производителю — поле над таблицей.
 - **Сортировка** по щелчку на заголовок: ▲ → ▼ → исходный порядок. IP и даты сортируются как числа.
   **Фильтр «Только те, что в сети»** включён по умолчанию. Состояние сортировки и фильтра хранится в браузере,
   поэтому переживает автообновление раз в 15 секунд.
@@ -63,6 +88,11 @@ sudo ./start.sh --uninstall         # убрать службу, таймер, �
   ссылка на общую папку (например, [web-share](../web-share)).
 - **Чистка:** таймер раз в 5 минут забывает клиентов, которых не было в сети дольше `DASH_PRUNE_HOURS`.
   Перед тем как забыть клиента, пингует его ещё раз.
+
+## Безопасность
+
+У панели нет авторизации: любой, кто открыл страницу, может менять подписи и закреплять IP. Держите её
+в доверенной сети (`DASH_BIND` ограничивает адрес прослушивания) или закрывайте межсетевым экраном.
 
 ## Настройки — `.env`
 
@@ -131,22 +161,47 @@ sudo ./start.sh --uninstall         # убрать службу, таймер, �
 ## Файлы
 
 ```
+install.sh          установка одной командой (curl | sudo bash) - скачивает проект и запускает start.sh
 start.sh            установка / обновление / удаление
 .env.example        все настройки с комментариями (скопировать в .env)
-pxe-dash.py         веб-сервер + страница, GET /api (JSON), POST /api/label
+pxe-dash.py         веб-сервер + страница, GET /api (JSON), POST /api/label, POST /api/fix
 pxe-dhcp-hook       dhcp-script для dnsmasq
 pxe-dash-prune      чистка давно не появлявшихся клиентов (--dry-run — только показать)
+pxe-dhcp-fixed      закреплённые IP -> dhcp-hostsfile dnsmasq (таймер раз в минуту)
 oui.tsv             база производителей "XXXXXX<TAB>Название"
 tools/make-oui.sh   пересобрать oui.tsv из /usr/share/hwdata/oui.txt (или указанного oui.txt)
+tests/test_dash.py  тесты HTTP API, хелпера и чистки (только stdlib)
+tests/container.sh  проверка start.sh в контейнере дистрибутива
+.github/workflows/ci.yml  CI
 ```
 
-После установки: `<папка установки>/{pxe-dash.py, pxe-dhcp-hook, pxe-dash-prune, oui.tsv, venv/, .env, log/}`,
-`/etc/systemd/system/<служба>.service`, `<служба>-prune.{service,timer}`, `/etc/logrotate.d/<служба>`, а также `/etc/dnsmasq.d/<служба>.conf`
+После установки: `<папка установки>/{pxe-dash.py, pxe-dhcp-hook, pxe-dash-prune, pxe-dhcp-fixed, oui.tsv, venv/, .env, log/}`,
+`/etc/systemd/system/<служба>.service`, `<служба>-prune.{service,timer}`, `<служба>-fixed.{service,timer}`,
+`/etc/logrotate.d/<служба>`, `/etc/dnsmasq.d/<служба>-fixed.hosts`, а также `/etc/dnsmasq.d/<служба>.conf`
 (свой DHCP) или `<служба>-hook.conf` (только хук).
+
+## Тесты и CI
+
+```bash
+python3 tests/test_dash.py -v                                              # API, хелпер, чистка
+docker run --rm -v "$PWD:/src:ro" debian:12 bash /src/tests/container.sh   # start.sh в контейнере
+```
+
+GitHub Actions (`.github/workflows/ci.yml`, при каждом push/PR и раз в неделю):
+
+- **lint** — `bash -n`, shellcheck, ruff, vermin (совместимость с Python 3.7);
+- **tests** — `tests/test_dash.py` на Python 3.10 и 3.13, отдельно на 3.7;
+- **distros** — `tests/container.sh` в Debian 10/12/13 и Ubuntu 24.04: пакеты, venv, юниты, logrotate,
+  конфиг dnsmasq, запуск, закрепление IP, удаление;
+- **linux-systemd** — `install.sh` на раннере с настоящим systemd: служба и страница, закрепление IP
+  доезжает до `dhcp-hostsfile`, обновление, удаление.
 
 ## API
 
-- `GET /api`: JSON-массив клиентов: `mac, label, ip, kind, vendor_class, hostname, vendor, online, lease, expires, last_seen, first_seen`.
+- `GET /api`: JSON-массив клиентов: `mac, label, ip, kind, vendor_class, fixed_ip, hostname, vendor, online,
+  lease, expires, last_seen, first_seen`.
 - `POST /api/label` `{"mac": "aa:bb:…", "label": "текст"}`: задать подпись. Пустая строка убирает подпись.
+- `POST /api/fix` `{"mac": "aa:bb:…", "ip": "10.0.0.50"}`: закрепить IP (статическая аренда dnsmasq).
+  Пустой `ip` снимает закрепление. Адрес, занятый другой арендой или закреплением, отклоняется (400).
 
 Требования: Python 3.7+ (Debian 10+), systemd, dnsmasq.
